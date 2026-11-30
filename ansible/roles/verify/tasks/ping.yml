@@ -1,0 +1,93 @@
+---
+- name: Ping every peer on the public network
+  ansible.builtin.command:
+    argv: [ping, -c, "2", -W, "2", "{{ hostvars[item].public_ip }}"]
+  loop: "{{ groups['all'] | difference([inventory_hostname]) | sort }}"
+  loop_control:
+    label: "{{ item }} ({{ hostvars[item].public_ip }})"
+  register: verify_ping_public
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Fail when a peer is unreachable on the public network
+  ansible.builtin.assert:
+    that: verify_ping_public.results | rejectattr('rc', 'eq', 0) | list | length == 0
+    fail_msg: >-
+      Unreachable on {{ public_network }} from {{ inventory_hostname }}:
+      {{ verify_ping_public.results | rejectattr('rc', 'eq', 0)
+         | map(attribute='item') | join(', ') }}
+    success_msg: >-
+      {{ inventory_hostname }} reaches all
+      {{ groups['all'] | length - 1 }} peers on {{ public_network }}
+
+# The cluster network carries replication/recovery only and exists on the Ceph
+# nodes, so the mesh is tested among those three hosts.
+- name: Ping every Ceph peer on the cluster network
+  ansible.builtin.command:
+    argv: [ping, -c, "2", -W, "2", "{{ hostvars[item].cluster_ip }}"]
+  loop: "{{ groups['ceph'] | difference([inventory_hostname]) | sort }}"
+  loop_control:
+    label: "{{ item }} ({{ hostvars[item].cluster_ip }})"
+  register: verify_ping_cluster
+  when: inventory_hostname in groups['ceph']
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Fail when a Ceph peer is unreachable on the cluster network
+  ansible.builtin.assert:
+    that: verify_ping_cluster.results | rejectattr('rc', 'eq', 0) | list | length == 0
+    fail_msg: >-
+      Unreachable on {{ cluster_network }} from {{ inventory_hostname }}:
+      {{ verify_ping_cluster.results | rejectattr('rc', 'eq', 0)
+         | map(attribute='item') | join(', ') }}
+    success_msg: "{{ inventory_hostname }} reaches all Ceph peers on {{ cluster_network }}"
+  when: inventory_hostname in groups['ceph']
+
+# MTU 9000 end to end: payload = MTU - 20 (IP) - 8 (ICMP), -M do forbids
+# fragmentation, so a reply proves the whole path carries jumbo frames.
+- name: Verify jumbo frames across the cluster network
+  ansible.builtin.command:
+    argv:
+      - ping
+      - -M
+      - do
+      - -s
+      - "{{ cluster_mtu | int - 28 }}"
+      - -c
+      - "2"
+      - -W
+      - "2"
+      - "{{ hostvars[item].cluster_ip }}"
+  loop: "{{ groups['ceph'] | difference([inventory_hostname]) | sort }}"
+  loop_control:
+    label: "{{ item }} ({{ hostvars[item].cluster_ip }})"
+  register: verify_ping_jumbo
+  when: inventory_hostname in groups['ceph']
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Record whether jumbo frames work
+  ansible.builtin.set_fact:
+    verify_jumbo_ok: >-
+      {{ (verify_ping_jumbo.results | default([])
+          | rejectattr('rc', 'eq', 0) | list | length) == 0 }}
+    verify_jumbo_failed_peers: >-
+      {{ verify_ping_jumbo.results | default([])
+         | rejectattr('rc', 'eq', 0) | map(attribute='item') | list }}
+  when: inventory_hostname in groups['ceph']
+
+# Not fatal here: the fix is a design decision (drop the cluster network to
+# MTU 1500 and record an ADR), not something this play should make silently.
+- name: Warn when jumbo frames do not pass
+  ansible.builtin.debug:
+    msg: >-
+      [WARN] MTU {{ cluster_mtu }} does not pass from {{ inventory_hostname }} to
+      {{ verify_jumbo_failed_peers | join(', ') }} on {{ cluster_network }}.
+      Manual follow-up: check the vmnet2 switch and the vmxnet3 adapter, or drop
+      the cluster network to MTU 1500 and record the decision in docs/adr/.
+  when:
+    - inventory_hostname in groups['ceph']
+    - not (verify_jumbo_ok | bool)

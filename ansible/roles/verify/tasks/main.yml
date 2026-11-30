@@ -1,0 +1,18 @@
+---
+# Read-only checks. Every shell-out carries check_mode: false and
+# changed_when: false so `--check --diff` stays clean (acceptance criterion A2).
+- name: Check name resolution from /etc/hosts
+  ansible.builtin.import_tasks: resolution.yml
+  tags: [verify, resolution]
+
+- name: Check IP connectivity between the VMs
+  ansible.builtin.import_tasks: ping.yml
+  tags: [verify, ping]
+
+- name: Check time synchronisation
+  ansible.builtin.import_tasks: time.yml
+  tags: [verify, time]
+
+- name: Check the disk layout
+  ansible.builtin.import_tasks: disks.yml
+  tags: [verify, disks]

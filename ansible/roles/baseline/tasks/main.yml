@@ -1,0 +1,12 @@
+---
+- name: Set the hostname from the inventory name
+  ansible.builtin.import_tasks: hostname.yml
+  tags: [baseline, hostname]
+
+- name: Render /etc/hosts from the inventory
+  ansible.builtin.import_tasks: hosts.yml
+  tags: [baseline, hosts]
+
+- name: Configure chrony time synchronisation
+  ansible.builtin.import_tasks: chrony.yml
+  tags: [baseline, chrony, time]

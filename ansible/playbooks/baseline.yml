@@ -1,0 +1,7 @@
+---
+- name: Apply the host baseline (hostname, /etc/hosts, chrony)
+  hosts: all
+  become: true
+  gather_facts: true
+  roles:
+    - baseline

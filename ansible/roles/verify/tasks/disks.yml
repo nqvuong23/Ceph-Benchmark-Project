@@ -1,0 +1,38 @@
+---
+# Expected layout: one 20 GB OS disk plus the extra_disks the inventory
+# declares (25 GB OSD on the Ceph nodes, 15 GB backup on ops-01, none on the
+# clients). Loop/ram/CD-ROM/device-mapper nodes are not disks.
+- name: Build the list of real block devices
+  ansible.builtin.set_fact:
+    verify_disks_present: >-
+      {{ ansible_facts.devices | dict2items
+         | rejectattr('key', 'match', '^(loop|ram|sr|fd|dm-|zram|md|nbd)')
+         | map(attribute='key') | sort | list }}
+    verify_disks_expected: "{{ (os_disk_count | int) + (extra_disks | default([]) | length) }}"
+
+- name: Record the disk check result
+  ansible.builtin.set_fact:
+    verify_disks_ok: "{{ (verify_disks_present | length) == (verify_disks_expected | int) }}"
+
+- name: Show the disks found
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }}: {{ verify_disks_present | length }} disk(s) found
+      ({% for dev in verify_disks_present %}{{ dev }} {{ ansible_facts.devices[dev].size }}{{ ", " if not loop.last }}{% endfor %}),
+      expected {{ verify_disks_expected }} = 1 OS
+      {% for disk in extra_disks | default([]) %}+ {{ disk.name }} {{ disk.size_gb }}GB {% endfor %}
+
+# A warning, not a failure: attaching a .vmdk is a host-side action outside
+# this play, and the remaining checks are still worth running.
+- name: Warn when the disk layout does not match the inventory
+  ansible.builtin.debug:
+    msg: >-
+      [WARN] {{ inventory_hostname }} has {{ verify_disks_present | length }}
+      disk(s) ({{ verify_disks_present | join(', ') }}) but the inventory expects
+      {{ verify_disks_expected }}
+      ({% for disk in extra_disks | default([]) %}{{ disk.name }} {{ disk.size_gb }}GB{{ ", " if not loop.last }}{% endfor %}
+      on top of the OS disk).
+      Manual follow-up: attach the missing .vmdk in VMware -- the disk triggers
+      are commented out in the Vagrantfile -- then re-run
+      `ansible-playbook site.yml --tags disks`.
+  when: not (verify_disks_ok | bool)

@@ -1,0 +1,54 @@
+---
+# Ubuntu 24.04 boots with systemd-timesyncd and no chrony package, so the
+# cache has to be usable before the install can succeed.
+- name: Refresh the apt cache
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: 3600
+  when: ansible_facts.os_family == 'Debian'
+  changed_when: false
+
+- name: Install chrony
+  ansible.builtin.package:
+    name: "{{ chrony_package }}"
+    state: present
+
+# chrony.service declares Conflicts=systemd-timesyncd.service, so systemd keeps
+# a not-found stub for that unit and service_facts reports the key on every
+# host -- including Rocky, where timesyncd does not exist at all. Checking the
+# vendor unit file is the only guard that tells the two cases apart.
+- name: Look for a systemd-timesyncd unit file
+  ansible.builtin.stat:
+    path: /usr/lib/systemd/system/systemd-timesyncd.service
+  register: baseline_timesyncd
+
+# Two time daemons fighting over the clock is the classic source of
+# MON_CLOCK_SKEW, so chrony is left as the only one running. On Ubuntu 24.04
+# installing chrony already removes the systemd-timesyncd package (both provide
+# time-daemon), which makes this a safety net rather than the usual path.
+- name: Stop and mask systemd-timesyncd
+  ansible.builtin.systemd:
+    name: systemd-timesyncd
+    state: stopped
+    enabled: false
+    masked: true
+  when: baseline_timesyncd.stat.exists
+
+- name: Render the chrony configuration
+  ansible.builtin.template:
+    src: chrony.conf.j2
+    dest: "{{ chrony_config_path }}"
+    owner: root
+    group: root
+    mode: "0644"
+    backup: true
+  notify: Restart chrony
+
+- name: Enable and start chrony
+  ansible.builtin.systemd:
+    name: "{{ chrony_service }}"
+    state: started
+    enabled: true
+
+- name: Apply the new configuration before anything measures the clock
+  ansible.builtin.meta: flush_handlers

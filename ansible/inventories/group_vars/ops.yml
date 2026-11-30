@@ -1,0 +1,3 @@
+---
+# ops-01 takes its time from the upstream pools and serves the rest of the lab.
+chrony_mode: server

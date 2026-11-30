@@ -1,0 +1,44 @@
+---
+- name: Verify name resolution, connectivity, time sync and disks
+  hosts: all
+  become: false
+  gather_facts: true
+  roles:
+    - verify
+
+- name: Summarise what needs manual follow-up
+  hosts: ops
+  become: false
+  gather_facts: false
+  tags: [verify, summary]
+  tasks:
+    - name: Build the status table
+      ansible.builtin.set_fact:
+        verify_summary: >-
+          {{ verify_summary | default([]) + [
+               '%-10s' | format(lab_host)
+               ~ ' disks=' ~ ('ok   ' if hostvars[lab_host].verify_disks_ok | default(false) | bool else 'WARN ')
+               ~ '(' ~ hostvars[lab_host].verify_disks_present | default([]) | length
+               ~ '/' ~ hostvars[lab_host].verify_disks_expected | default('?') ~ ')'
+               ~ '  time=' ~ ('ok  ' if hostvars[lab_host].verify_time_ok | default(false) | bool else 'WARN')
+               ~ '  source=' ~ ('ok  ' if hostvars[lab_host].verify_time_source_ok | default(false) | bool else 'WARN')
+               ~ '  jumbo=' ~ ('n/a ' if lab_host not in groups['ceph']
+                               else ('ok  ' if hostvars[lab_host].verify_jumbo_ok | default(false) | bool else 'WARN'))
+             ] }}
+      loop: "{{ groups['all'] | sort }}"
+      loop_control:
+        loop_var: lab_host
+        label: "{{ lab_host }}"
+
+    - name: Show the status table
+      ansible.builtin.debug:
+        msg: "{{ verify_summary }}"
+
+    - name: Note that warnings above are handled by hand
+      ansible.builtin.debug:
+        msg: >-
+          Any WARN above is intentionally non-fatal: missing disks and a failing
+          MTU 9000 path are host-side actions in VMware, and time sync may need
+          another minute. Fix them, then re-run `ansible-playbook site.yml`.
+      when: >-
+        verify_summary | select('search', 'WARN') | list | length > 0

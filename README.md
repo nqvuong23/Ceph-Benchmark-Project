@@ -1,1 +1,1 @@
-# Private-Cloud-Infrastructure-with-OpenStack-and-Ceph
+# Benchmark Ceph Storage Infrastructure

@@ -1,0 +1,71 @@
+---
+# waitsync <max-tries> <max-correction> <max-skew> <interval>
+# max-correction 0.05s is the same threshold as the ClockSkew alert, so a node
+# that passes here will not immediately trip monitoring.
+- name: Wait for the clock to synchronise
+  ansible.builtin.command:
+    argv:
+      - chronyc
+      - waitsync
+      - "{{ chrony_sync_retries }}"
+      - "0.05"
+      - "0"
+      - "{{ chrony_sync_delay }}"
+  register: verify_waitsync
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Read chrony tracking state
+  ansible.builtin.command: chronyc -n tracking
+  register: verify_tracking
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Read chrony sources
+  ansible.builtin.command: chronyc -n sources
+  register: verify_sources
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Record the time sync result
+  ansible.builtin.set_fact:
+    verify_time_ok: "{{ verify_waitsync.rc | default(1) == 0 }}"
+    # On a client the reference must be ops-01; on ops-01 it is an upstream
+    # address, which this check deliberately does not pin down.
+    verify_time_source_ok: >-
+      {{ chrony_mode == 'server'
+         or hostvars[ntp_server_host].public_ip in (verify_tracking.stdout | default('')) }}
+
+- name: Show the time hierarchy for the record
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }} (chrony {{ chrony_mode }}):
+      {{ (verify_tracking.stdout_lines | default([]))
+         | select('search', '^(Reference ID|Stratum|System time|Last offset|Leap status)')
+         | join(' | ') }}
+
+- name: Warn when the clock has not synchronised yet
+  ansible.builtin.debug:
+    msg: >-
+      [WARN] {{ inventory_hostname }} has not synchronised within
+      {{ chrony_sync_retries | int * chrony_sync_delay | int }}s.
+      {% if chrony_mode == 'client' %}Check that chrony on {{ ntp_server_host }}
+      ({{ hostvars[ntp_server_host].public_ip }}) is running and allows
+      {{ public_network }}.{% else %}Check the vmnet8 NAT uplink -- ops-01 is the
+      only node with a route to the upstream pools.{% endif %}
+      Sources seen: {{ verify_sources.stdout_lines | default([]) | join(' / ') }}
+  when: not (verify_time_ok | bool)
+
+- name: Warn when a client is not following ops-01
+  ansible.builtin.debug:
+    msg: >-
+      [WARN] {{ inventory_hostname }} is synchronised but its reference is not
+      {{ ntp_server_host }} ({{ hostvars[ntp_server_host].public_ip }}).
+      Another time source is in play -- check {{ chrony_config_path }} and that
+      systemd-timesyncd is masked.
+  when:
+    - verify_time_ok | bool
+    - not (verify_time_source_ok | bool)

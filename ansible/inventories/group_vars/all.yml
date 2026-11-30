@@ -1,0 +1,35 @@
+---
+# ---------------------------------------------------------------------------
+# Lab-wide facts (network layout taken from ZONES in the Vagrantfile)
+# ---------------------------------------------------------------------------
+public_network: 192.168.10.0/24
+cluster_network: 192.168.20.0/24
+cluster_mtu: 9000
+
+# ---------------------------------------------------------------------------
+# Time sync: ops-01 is the lab's root NTP server, everything else follows it.
+# ---------------------------------------------------------------------------
+ntp_server_host: ops-01
+chrony_mode: client          # overridden to "server" in group_vars/ops.yml
+
+# Only consulted on the chrony server (ops-01). vmnet8 is NAT, so ops-01 is
+# the single node with a route to the Internet.
+chrony_upstream_pools:
+  - 0.pool.ntp.org
+  - 1.pool.ntp.org
+  - 2.pool.ntp.org
+chrony_allow_networks:
+  - 192.168.10.0/24
+  - 192.168.20.0/24
+# Served stratum when upstream is unreachable, so an offline lab still agrees
+# on a single clock instead of drifting apart per node.
+chrony_local_stratum: 10
+
+# How long `verify` waits for a node to lock onto its source before warning.
+chrony_sync_retries: 10
+chrony_sync_delay: 6
+
+# ---------------------------------------------------------------------------
+# Disk expectations: one OS disk plus whatever extra_disks the host declares.
+# ---------------------------------------------------------------------------
+os_disk_count: 1

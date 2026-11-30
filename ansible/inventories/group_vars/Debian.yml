@@ -1,0 +1,6 @@
+---
+# Ubuntu 24.04 (ops-01, clients). Group created at runtime by group_by in site.yml.
+chrony_package: chrony
+chrony_service: chrony
+chrony_config_path: /etc/chrony/chrony.conf
+chrony_driftfile: /var/lib/chrony/chrony.drift

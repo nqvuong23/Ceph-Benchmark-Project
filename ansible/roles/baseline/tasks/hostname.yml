@@ -1,0 +1,21 @@
+---
+# Vagrant already sets the hostname at boot; doing it here as well means a VM
+# created by any other means (or renamed by hand) converges to the inventory.
+- name: Set the static hostname to the inventory name
+  ansible.builtin.hostname:
+    name: "{{ inventory_hostname }}"
+    use: systemd
+
+- name: Assert the running hostname matches the inventory
+  ansible.builtin.command: hostname
+  register: baseline_hostname_now
+  changed_when: false
+  check_mode: false
+
+- name: Fail when the kernel hostname did not take effect
+  ansible.builtin.assert:
+    that: baseline_hostname_now.stdout | trim == inventory_hostname
+    fail_msg: >-
+      hostname is '{{ baseline_hostname_now.stdout | trim }}' but the inventory
+      says '{{ inventory_hostname }}'
+    success_msg: "hostname = {{ inventory_hostname }}"

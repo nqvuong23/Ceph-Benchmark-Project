@@ -1,0 +1,36 @@
+---
+# ahostsv4, not `getent hosts`: the latter looks up AF_INET6 first, and since
+# /etc/hosts carries no IPv6 record for the lab, the glibc `myhostname` NSS
+# module answers a host's own name with a fe80:: link-local address. ahostsv4
+# forces AF_INET, so the answer comes from /etc/hosts as intended.
+# Output format: "<ip>  STREAM <name>" followed by DGRAM/RAW lines.
+- name: Resolve every lab hostname to an IPv4 address
+  ansible.builtin.command:
+    argv: [getent, ahostsv4, "{{ item }}"]
+  loop: "{{ groups['all'] | sort }}"
+  register: verify_getent
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Fail when a lab hostname does not resolve
+  ansible.builtin.assert:
+    that: verify_getent.results | rejectattr('rc', 'eq', 0) | list | length == 0
+    fail_msg: >-
+      These names do not resolve on {{ inventory_hostname }}:
+      {{ verify_getent.results | rejectattr('rc', 'eq', 0)
+         | map(attribute='item') | join(', ') }}
+      -- /etc/hosts was not applied correctly.
+    success_msg: "all {{ groups['all'] | length }} lab hostnames resolve"
+
+- name: Fail when a hostname resolves to the wrong address
+  ansible.builtin.assert:
+    that: (item.stdout_lines | first).split()[0] == hostvars[item.item].public_ip
+    fail_msg: >-
+      '{{ item.item }}' resolves to
+      '{{ (item.stdout_lines | first).split()[0] }}' but the inventory says
+      {{ hostvars[item.item].public_ip }}
+    quiet: true
+  loop: "{{ verify_getent.results | selectattr('rc', 'eq', 0) | list }}"
+  loop_control:
+    label: "{{ item.item }}"

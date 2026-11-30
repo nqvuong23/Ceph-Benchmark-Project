@@ -1,0 +1,26 @@
+# {{ ansible_managed }}
+# chrony_mode = {{ chrony_mode }}
+{% if chrony_mode == 'server' %}
+# Root of the lab's time hierarchy: takes the time from upstream over the
+# vmnet8 NAT uplink and serves it to every other VM.
+{% for pool in chrony_upstream_pools %}
+pool {{ pool }} iburst maxsources 2
+{% endfor %}
+
+{% for network in chrony_allow_networks %}
+allow {{ network }}
+{% endfor %}
+
+# Keep serving a consistent clock when the uplink is down, so an isolated lab
+# stays internally synchronised instead of every node free-running.
+local stratum {{ chrony_local_stratum }}
+{% else %}
+# {{ ntp_server_host }} is the only time source: a client that also talked to
+# the Internet could disagree with the cluster it is being measured against.
+server {{ hostvars[ntp_server_host].public_ip }} iburst prefer minpoll 4 maxpoll 6
+{% endif %}
+
+driftfile {{ chrony_driftfile }}
+makestep 1.0 3
+rtcsync
+logdir /var/log/chrony

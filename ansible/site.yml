@@ -1,0 +1,23 @@
+---
+# Full initial configuration of the lab. Run from the ansible/ directory on
+# ops-01:  ansible-playbook site.yml
+#
+# Tags:  hostname | hosts | chrony | verify | ping | time | disks
+- name: Classify hosts by OS family
+  hosts: all
+  gather_facts: true
+  tags: [always]
+  tasks:
+    # Rocky on the Ceph nodes, Ubuntu everywhere else. This creates the
+    # RedHat/Debian groups so group_vars/{RedHat,Debian}.yml apply, which is
+    # where every package/service/path difference lives.
+    - name: Create a group per OS family
+      ansible.builtin.group_by:
+        key: "{{ ansible_facts.os_family }}"
+      changed_when: false
+
+- name: Host baseline
+  ansible.builtin.import_playbook: playbooks/baseline.yml
+
+- name: Verification
+  ansible.builtin.import_playbook: playbooks/verify.yml
