@@ -32,7 +32,7 @@
       {{ verify_disks_expected }}
       ({% for disk in extra_disks | default([]) %}{{ disk.name }} {{ disk.size_gb }}GB{{ ", " if not loop.last }}{% endfor %}
       on top of the OS disk).
-      Manual follow-up: attach the missing .vmdk in VMware -- the disk triggers
-      are commented out in the Vagrantfile -- then re-run
-      `ansible-playbook site.yml --tags disks`.
+      Manual follow-up: run vagrant-provision/create-vm-disks.ps1 on the host
+      if the .vmdk is missing, then `vagrant reload <this-vm>` to attach it,
+      then re-run `ansible-playbook site.yml --tags disks`.
   when: not (verify_disks_ok | bool)

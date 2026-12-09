@@ -6,13 +6,13 @@ Ansible: `cephadm_bootstrap`, `ceph_cluster`, `ceph_pools`.
 
 | Hạng mục | Giá trị |
 |---|---|
-| Ceph | Tentacle 20.2.x (`rpm-tentacle/el9`, bản mới nhất khi viết: 20.2.4) |
-| OS | Rocky Linux 9 trên cả 3 node |
+| Ceph | Tentacle 20.2.x từ `download.ceph.com/debian-tentacle`, suite `noble` (bản khi viết: `20.2.5-1noble`) |
+| OS | Ubuntu 24.04 LTS trên cả 3 node |
 | Container runtime | podman (cephadm yêu cầu >= 2.0.2) |
 | Bootstrap node | ceph-01 (192.168.10.11), là node duy nhất có label `_admin` |
 | Public network | 192.168.10.0/24, MTU 1500 |
 | Cluster network | 192.168.20.0/24, MTU 9000 |
-| OSD | 1 disk raw 25 GB mỗi node (`/dev/sdb`), BlueStore |
+| OSD | 1 disk raw 25 GB mỗi node, BlueStore. **Đừng giả định tên `/dev/sdb`** — disk thứ hai gắn trên controller `scsi1`, còn disk OS tùy box có thể là `nvme0n1`, khi đó disk data thành `/dev/sda`. Luôn xác nhận bằng `lsblk` |
 
 Ký hiệu: `[ceph-01]` = chạy trên ceph-01, `[all-ceph]` = chạy trên cả ba node,
 `[ops-01]` = chạy trên ops-01.
@@ -28,12 +28,13 @@ Phải xong hết, không bỏ qua bước nào:
    `source` và `jumbo`. Ceph đặc biệt nhạy với lệch đồng hồ và với `/etc/hosts`
    không khớp hostname.
 
-2. **Mỗi node ceph có disk thứ hai 25 GB còn trống.** Trigger tạo `.vmdk` trong
-   `Vagrantfile` đang bị comment, nên mặc định **chưa có** — role `verify` sẽ
-   cảnh báo. Thêm tay trong VMware Workstation: VM Settings → Add → Hard Disk →
-   SCSI → 25 GB → *Store virtual disk as a single file*, rồi đặt disk mode là
-   **Independent / Persistent** để snapshot VM không chụp dữ liệu OSD (`make
-   revert` phục hồi OS, không phục hồi OSD — đúng thiết kế).
+2. **Mỗi node ceph có disk thứ hai 25 GB còn RAW.** `.vmdk` được tạo trên host
+   bằng `vagrant-provision\create-vm-disks.ps1` và attach bởi `Vagrantfile`
+   (controller `scsi1`). Trên ba node ceph, `node[:disk][:fs]` là `nil` nên
+   không gì format nó — cephadm cần một device không partition table, không
+   filesystem signature. Xác nhận bằng `lsblk -f`: disk 25G phải trống cột
+   `FSTYPE`. Nếu `ansible-playbook site.yml --tags disks` còn báo `WARN` thì
+   disk chưa tới được guest, dừng ở đây và xử lý trước.
 
 3. **Ceph node ra được Internet** để pull container image. Đường ra là adapter
    NAT mặc định của Vagrant (`eth0`), không phải hai adapter lab.
@@ -42,36 +43,38 @@ Kiểm tra nhanh trên từng node:
 
 ```bash
 # [all-ceph]
-lsblk -d -o NAME,SIZE,TYPE             # chờ thấy sda 20G + sdb 25G
-getenforce                             # Enforcing — giữ nguyên, không tắt
-systemctl is-active chronyd            # active
+lsblk -d -o NAME,SIZE,TYPE             # 2 disk: 20G (OS) + 25G (OSD). Ghi lại tên disk 25G
+sudo aa-status --enabled && echo "AppArmor: enabled"   # giữ bật, không tắt
+systemctl is-active chrony             # active
 chronyc tracking | head -3             # Reference ID phải là 192.168.10.20
 hostname                               # đúng ceph-0X, không có domain
 ping -c2 -M do -s 8972 192.168.20.12   # jumbo frame qua cluster network
 getent hosts download.ceph.com         # có đường ra Internet
 ```
 
-### Tắt firewalld tạm thời
+### Xác nhận ufw không chặn
 
-Dự án chưa có role `firewall`, và bento Rocky 9 bật `firewalld` sẵn — để nguyên
-thì MON/OSD/MDS không nói chuyện được với nhau và cluster treo ở `HEALTH_WARN`
-rất khó đoán nguyên nhân.
+Dự án chưa có role `firewall`. Box bento Ubuntu để `ufw` ở trạng thái inactive,
+nên thường không cần làm gì — nhưng kiểm tra một lần, vì nếu nó bật thì MON/OSD/
+MDS không nói chuyện được với nhau và cluster treo ở `HEALTH_WARN` rất khó đoán
+nguyên nhân.
 
 ```bash
 # [all-ceph]
-sudo systemctl disable --now firewalld
-systemctl is-enabled firewalld || echo "firewalld: off"
+sudo ufw status                        # chờ "Status: inactive"
+sudo ufw disable                       # chỉ chạy nếu dòng trên báo active
 ```
 
-Đây là nợ kỹ thuật có chủ ý: ghi một dòng vào `docs/troubleshooting-log.md` và
-đóng lại bằng role `firewall` (port allowlist trong `group_vars/all.yml`) trước
-khi chạy A8.
+Nếu phải tắt, đó là nợ kỹ thuật có chủ ý: ghi một dòng vào
+`docs/troubleshooting-log.md` và đóng lại bằng role `firewall` (port allowlist
+trong `inventories/group_vars/all.yml`) trước khi chạy A8.
 
 ### Gói phụ thuộc
 
 ```bash
 # [all-ceph]
-sudo dnf install -y podman lvm2 python3 chrony
+sudo apt-get update
+sudo apt-get install -y podman lvm2 python3 chrony
 podman --version                       # >= 2.0.2
 python3 --version                      # >= 3.8 cho Tentacle
 ```
@@ -85,23 +88,35 @@ Chỉ cần trên node bootstrap.
 ```bash
 # [ceph-01]
 CEPH_RELEASE=tentacle
-curl --silent --remote-name --location \
-  "https://download.ceph.com/rpm-${CEPH_RELEASE}/el9/noarch/cephadm"
-chmod +x cephadm
+CODENAME=$(. /etc/os-release && echo "$VERSION_CODENAME")   # noble
 
-sudo ./cephadm add-repo --release "${CEPH_RELEASE}"
-sudo ./cephadm install
-which cephadm                          # /usr/sbin/cephadm
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://download.ceph.com/keys/release.asc \
+  | sudo gpg --dearmor -o /etc/apt/keyrings/ceph.gpg
+sudo chmod 0644 /etc/apt/keyrings/ceph.gpg
 
-# ceph CLI trên host, để không phải vào `cephadm shell` mỗi lần
-sudo cephadm install ceph-common
+echo "deb [signed-by=/etc/apt/keyrings/ceph.gpg] https://download.ceph.com/debian-${CEPH_RELEASE}/ ${CODENAME} main" \
+  | sudo tee /etc/apt/sources.list.d/ceph.list
+
+sudo apt-get update
+sudo apt-get install -y cephadm ceph-common
+cephadm version
 ceph -v                                # ceph version 20.2.x tentacle
 ```
 
-Không có gói `cephadm` trong repo Rocky 9 — tài liệu Ceph chỉ liệt kê đường
-distro-package cho Ubuntu, CentOS Stream, Fedora và SUSE. Với Rocky thì
-`add-repo` + `install` như trên là đường chính thức. Hai cách (tải script vs.
-gói distro) loại trừ nhau, đừng trộn.
+Dùng `lsb_release` thì gọn hơn nhưng box tối giản có thể không có nó, nên lấy
+codename từ `/etc/os-release`.
+
+Hai lưu ý về repo này:
+
+- Repo Ubuntu 24.04 **chỉ có Squid 19.2.x**, không có Tentacle. Vì vậy phải thêm
+  repo của Ceph, không `apt install ceph-common` từ archive mặc định.
+- Suite `noble` trong `debian-tentacle` từng bị thiếu ở 20.2.3 và 20.2.4 rồi
+  quay lại ở 20.2.5. Kiểm tra trước khi tin:
+  `curl -sI https://download.ceph.com/debian-tentacle/dists/noble/Release`.
+  Nếu một ngày nó mất, hai đường thoát là ghim `jammy` trong `ceph.list`, hoặc
+  tải thẳng script `cephadm` (`curl -O https://download.ceph.com/debian-tentacle/pool/main/c/ceph/...`)
+  và chạy container-based — ghi lựa chọn vào ADR.
 
 ---
 
@@ -206,16 +221,16 @@ touch /root/.ssh/authorized_keys
 grep -qF -f /tmp/ceph.pub /root/.ssh/authorized_keys \
   || cat /tmp/ceph.pub >> /root/.ssh/authorized_keys
 chmod 600 /root/.ssh/authorized_keys
-restorecon -R /root/.ssh
 rm -f /tmp/ceph.pub
 REMOTE
 done
 rm -f /tmp/ceph.pub
 ```
 
-`restorecon` là bắt buộc trên Rocky: file key ghi bằng tay không có context
-`ssh_home_t`, sshd sẽ từ chối mà không báo gì hữu ích ở phía client — đúng cái
-bẫy mà `vagrant-provision/bootstrap.sh` đã xử lý cho user `vagrant`.
+Trên Ubuntu không cần `restorecon`: AppArmor không dùng file context cho sshd
+như SELinux, nên chỉ cần quyền 700 trên `/root/.ssh` và 600 trên
+`authorized_keys` là đủ. Sai quyền thì sshd từ chối mà không báo gì hữu ích ở
+phía client, nên đừng bỏ hai dòng `chmod`.
 
 Đăng ký host. Luôn truyền IP tường minh — không có IP thì cephadm phải nhờ DNS,
 còn lab này chỉ có `/etc/hosts`. Tên host phải khớp đúng output của `hostname`
@@ -271,12 +286,25 @@ placement:
 spec:
   data_devices:
     paths:
-      - /dev/sdb
+      - /dev/sdb          # <-- thay bằng tên thật, xem bên dưới
   objectstore: bluestore
 SPEC
 
 sudo ceph orch apply -i ~/specs/cluster.yaml
 ```
+
+**Xác nhận tên disk trước khi apply.** Disk thứ hai gắn trên controller `scsi1`;
+nếu box đặt disk OS trên NVMe thì disk data là `/dev/sda`, không phải `/dev/sdb`.
+Để cephadm tự nói cho biết:
+
+```bash
+# [ceph-01]
+sudo ceph orch device ls --wide
+```
+
+Cột `PATH` của ba dòng `Available=Yes`, size 25G chính là giá trị cần điền vào
+`paths:`. Nếu cả ba node ra cùng một tên (trường hợp bình thường, vì cùng một
+box) thì sửa một dòng là xong.
 
 Dùng `paths:` thay cho `all-available-devices` là có chủ ý: spec tường minh thì
 không bao giờ có chuyện cephadm "ăn" mất một disk vừa cắm thêm cho việc khác.
@@ -289,7 +317,7 @@ Theo dõi đến khi đủ 3 MON và 3 OSD:
 ```bash
 # [ceph-01]
 watch -n5 'sudo ceph -s; sudo ceph orch ps --refresh'
-sudo ceph orch device ls               # cả 3 /dev/sdb chuyển sang Available=No
+sudo ceph orch device ls               # cả 3 disk 25G chuyển sang Available=No
 sudo ceph osd tree                     # 3 host, mỗi host 1 osd, up/in
 ```
 
@@ -458,7 +486,7 @@ sudo ceph orch device ls
 | `ceph -s` → osd | `3 osds: 3 up, 3 in` |
 | `ceph -s` → mds | `1/1 daemons up, 1 standby` |
 | `ceph orch ps` | Mọi daemon `running`, không có `error`/`starting` kéo dài |
-| `ceph orch device ls` | 3 × `/dev/sdb`, `Available = No` (đã thành OSD) |
+| `ceph orch device ls` | 3 × disk 25G, `Available = No` (đã thành OSD) |
 
 Nếu `HEALTH_WARN` vì `1 pool(s) do not have an application enabled` thì gán
 application cho pool đó; nếu vì clock skew thì xem mục 8.
@@ -567,8 +595,17 @@ sudo rbd rm rbd-services/smoke
 CephFS — mount thật từ ops-01, vì MDS "up" không có nghĩa là client ghi được:
 
 ```bash
-# [ops-01]
+# [ops-01] -- thêm repo Ceph trước, archive Ubuntu chỉ có Squid 19.x
+CODENAME=$(. /etc/os-release && echo "$VERSION_CODENAME")
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://download.ceph.com/keys/release.asc \
+  | sudo gpg --dearmor -o /etc/apt/keyrings/ceph.gpg
+sudo chmod 0644 /etc/apt/keyrings/ceph.gpg
+echo "deb [signed-by=/etc/apt/keyrings/ceph.gpg] https://download.ceph.com/debian-tentacle/ ${CODENAME} main" \
+  | sudo tee /etc/apt/sources.list.d/ceph.list
+sudo apt-get update
 sudo apt-get install -y ceph-common
+
 sudo install -d -m 755 /etc/ceph
 for f in ceph.conf ceph.client.admin.keyring; do
   ssh -i ~/.ssh/ansible-key vagrant@192.168.10.11 "sudo cat /etc/ceph/$f" \
@@ -601,7 +638,7 @@ curl -s http://192.168.10.13:8080 | head -c 200; echo
 ```
 
 Mong đợi: XML `ListAllMyBucketsResult` của anonymous user. Nếu connection
-refused thì xem RGW daemon và firewalld trên ceph-03.
+refused thì xem RGW daemon và `ufw status` trên ceph-03.
 
 ### 7.7 Prometheus endpoint (chuẩn bị cho monitoring)
 
@@ -638,17 +675,19 @@ chứng → cách chẩn đoán → nguyên nhân gốc → cách xử lý.
 
 | Triệu chứng | Nguyên nhân thường gặp | Xử lý |
 |---|---|---|
-| `ceph orch device ls` báo `/dev/sdb` không Available | Còn partition / LVM / signature cũ | `sudo ceph orch device zap ceph-0X /dev/sdb --force`, hoặc khi chưa có cluster: `sudo wipefs -a /dev/sdb && sudo sgdisk --zap-all /dev/sdb` |
-| `/dev/sdb` không tồn tại | Chưa gắn disk (trigger trong `Vagrantfile` đang comment) | Gắn disk trong VMware rồi `sudo udevadm trigger` hoặc reboot. Không dùng loop device để thay thế: số đo B1–B6 sẽ vô nghĩa |
-| `ceph orch host add` lỗi SSH | Key chưa vào `/root/.ssh` hoặc thiếu SELinux context | Làm lại mục 4; kiểm tra `sudo ausearch -m avc -ts recent` trên node đích |
+| `ceph orch device ls` báo disk 25G không Available | Còn partition / LVM / signature cũ | `sudo ceph orch device zap ceph-0X <dev> --force`, hoặc khi chưa có cluster: `sudo wipefs -a <dev> && sudo sgdisk --zap-all <dev>` |
+| Chỉ thấy 1 disk trong `lsblk` | `.vmdk` chưa được tạo, hoặc chưa attach | Chạy `vagrant-provision\create-vm-disks.ps1` trên host rồi `vagrant reload <node>`. Không dùng loop device để thay thế: số đo B1–B6 sẽ vô nghĩa |
+| Disk 25G xuất hiện nhưng đã có filesystem | Provisioner `disk` format nhầm (chỉ được chạy ở ops-01/client) | Kiểm tra `node[:disk][:fs]` của node đó trong `Vagrantfile` phải là `nil`, rồi `sudo wipefs -a <dev>` |
+| `ceph orch host add` lỗi SSH | Key chưa vào `/root/.ssh`, hoặc sai quyền 700/600 | Làm lại mục 4; thử `sudo ssh -i /etc/ceph/ceph.pub -o IdentitiesOnly=yes root@ceph-02 true` từ ceph-01 để thấy lỗi thật |
 | `ceph orch host add` lỗi hostname mismatch | Tên truyền vào khác output `hostname` | Dùng tên ngắn đúng như `hostname`; chạy lại `ansible-playbook site.yml --tags hostname` |
-| MON không lên quorum, OSD `down` lác đác | `firewalld` còn chạy | `sudo systemctl disable --now firewalld` trên cả 3 node |
+| MON không lên quorum, OSD `down` lác đác | `ufw` đang active | `sudo ufw status` trên cả 3 node; nếu active thì `sudo ufw disable` |
 | `HEALTH_WARN clock skew detected` | chrony chưa sync hoặc node lấy nguồn khác ops-01 | `chronyc tracking`, `chronyc sources`; `ansible-playbook site.yml --tags chrony` |
 | OSD flapping sau khi có tải recovery | MTU 9000 không đi hết đường cluster | `ping -M do -s 8972` giữa các node; nếu fail thì hạ cluster network về MTU 1500, ghi ADR, và báo C2 là "not measurable" |
 | `podman pull` fail / bootstrap treo ở pull image | Không có đường ra Internet hoặc DNS lỗi | `getent hosts quay.io`; kiểm tra adapter NAT `eth0` còn DHCP |
 | OSD bị OOM kill | `osd_memory_target` + MON + RGW vượt RAM node | Giảm tải trên ceph-03 trước; ghi lại vì đây là dữ liệu cho A10/D12 |
 | Lệnh `ceph` báo permission denied | keyring 0600 của root | Dùng `sudo ceph`, hoặc `sudo -i` |
-| SELinux chặn container | Thiếu `container-selinux` | `sudo dnf install -y container-selinux`; **không** `setenforce 0` — xử lý bằng context/boolean rồi ghi ADR |
+| AppArmor chặn container | Profile podman chặn mount/path mà cephadm cần | `sudo journalctl -k -g apparmor` để xem denial; **không** `aa-teardown`/disable — sửa profile rồi ghi ADR |
+| `apt-get install cephadm` không thấy package | Repo Ceph chưa thêm, hoặc suite `noble` đang thiếu | Xem lại mục 1; `apt-cache policy cephadm` phải trỏ về `download.ceph.com` chứ không phải archive Ubuntu (archive chỉ có Squid 19.x) |
 | Mất 1 OSD, cluster không tự về `HEALTH_OK` | 1 OSD/node + size 3 → không có chỗ để đặt bản copy thứ ba | Đúng như thiết kế (D1): cluster ở `degraded` cho tới khi thay disk |
 
 Thu thập log khi cần mở rộng:
@@ -672,12 +711,19 @@ FSID=$(sudo ceph fsid); echo "$FSID"
 
 # [all-ceph] chạy trên từng node
 sudo cephadm rm-cluster --force --zap-osds --fsid "$FSID"
-sudo wipefs -a /dev/sdb
+sudo wipefs -a <dev>                   # <dev> = disk 25G, xác nhận bằng lsblk
 ```
 
-`--zap-osds` xóa dữ liệu OSD, không có đường quay lại. Vì OSD disk là
-*independent-persistent*, snapshot VM **không** chứa dữ liệu OSD — `make revert`
-phục hồi OS chứ không phục hồi cluster.
+`--zap-osds` xóa dữ liệu OSD, không có đường quay lại.
+
+Disk thứ hai để ở snapshot mode mặc định (không phải *independent*), vì
+Workstation chặn snapshot một VM đang chạy nếu VM đó có independent disk, mà
+`labstor drill` thì cần snapshot VM đang chạy. Hệ quả: snapshot VM **có** chứa
+dữ liệu OSD, nên `make revert` rollback cả cluster. Hai điều phải nhớ:
+`make revert` là thao tác all-or-nothing trên cả ba node (revert một node đang
+khi hai node kia vẫn chạy sẽ đưa một OSD cũ trở lại cluster), và kịch bản D9
+phải phục hồi bằng CephFS snapshot / restic, **tuyệt đối không** bằng
+`make revert`, nếu không drill đó không đo được gì.
 
 ---
 
@@ -689,7 +735,7 @@ ra tại một thời điểm (bench, drill, backup) thì thuộc Bash/Python.
 
 | Bước ở trên | Role sẽ nhận | Ghi chú khi Ansible hóa |
 |---|---|---|
-| 0 — firewalld, podman, lvm2 | `baseline`, `firewall` | `firewall` thay chỗ "tắt firewalld" bằng port allowlist trong `group_vars/all.yml` |
+| 0 — ufw, podman, lvm2 | `baseline`, `firewall` | `firewall` thay chỗ kiểm tra ufw bằng port allowlist trong `inventories/group_vars/all.yml` |
 | 1–3 — cài cephadm, bootstrap, config RAM, mgr module | `cephadm_bootstrap` | Guard bằng `ceph -s -f json` để lần chạy thứ hai là no-op (A2) |
 | 4 — phân phối key, `orch host add` | `cephadm_bootstrap` | `changed_when` lấy từ `ceph orch host ls -f json`, không parse text |
 | 5 — service specs | `ceph_cluster` | File spec chuyển vào `roles/ceph_cluster/files/specs/`, apply bằng `ceph orch apply -i` |

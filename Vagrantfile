@@ -5,8 +5,6 @@ require "yaml"
 
 UBUNTU_BOX            = "bento/ubuntu-24.04"
 UBUNTU_BOX_VERSION    = "202510.26.0"
-ROCKY_BOX             = "bento/rockylinux-9"
-ROCKY_BOX_VERSION     = "202510.26.0"
 PROVIDER              = "vmware_desktop"
 
 BOOTSTRAP_SCRIPT_PATH = "vagrant-provision/bootstrap.sh"
@@ -18,10 +16,10 @@ PRIVATE_KEY_DEST_PATH = "/home/vagrant/.ssh/ansible-key"
 
 NETMASK               = "255.255.255.0"
 IPV4_CIDR             = 24
-MAC_PREFIX            = "00:50:56" 
-CONTROL_NAME          = "ops-01"  
+MAC_PREFIX            = "00:50:56"
+CONTROL_NAME          = "ops-01"
 
-NM_CONN_DIR           = "/etc/NetworkManager/system-connections"
+DISK_CONTROLLER       = "scsi1"
 
 ZONES = [
   { name: "public",  subnet: "192.168.10.0/24", mtu: 1500 },
@@ -29,32 +27,29 @@ ZONES = [
 ]
 
 NODES = [
-  { name: "ceph-01", os: :rocky, mem: 3072, cpus: 2,
+  { name: "ceph-01", mem: 3072, cpus: 2,
     ips: ["192.168.10.11", "192.168.20.11"],
-    disks: [{ name: "osd", size: "25GB" }] },
+    disk: { path: ".vm-disk/ceph-01-osd.vmdk", size: "25GB", fs: nil } },
 
-  { name: "ceph-02", os: :rocky, mem: 3072, cpus: 2,
+  { name: "ceph-02", mem: 3072, cpus: 2,
     ips: ["192.168.10.12", "192.168.20.12"],
-    disks: [{ name: "osd", size: "25GB" }] },
+    disk: { path: ".vm-disk/ceph-02-osd.vmdk", size: "25GB", fs: nil } },
 
-  { name: "ceph-03", os: :rocky, mem: 2048, cpus: 2,
+  { name: "ceph-03", mem: 2048, cpus: 2,
     ips: ["192.168.10.13", "192.168.20.13"],
-    disks: [{ name: "osd", size: "25GB" }] },
+    disk: { path: ".vm-disk/ceph-03-osd.vmdk", size: "25GB", fs: nil } },
 
-  { name: "ops-01", os: :ubuntu, mem: 2048, cpus: 2,
+  { name: "ops-01", mem: 2048, cpus: 2,
     ips: ["192.168.10.20"],
-    disks: [{ name: "backup", size: "15GB" }] },
+    disk: { path: ".vm-disk/ops-01-backup.vmdk", size: "15GB",
+            fs: "ext4", mount: "/srv/backup", label: "labstor-backup" } },
 
-  { name: "client-01", os: :ubuntu, mem: 512, cpus: 1,
+  { name: "client-01", mem: 512, cpus: 1,
     ips: ["192.168.10.21"] },
 
-  { name: "client-02", os: :ubuntu, mem: 512, cpus: 1,
+  { name: "client-02", mem: 512, cpus: 1,
     ips: ["192.168.10.22"] },
 ]
-
-# def lab_disk_path(node_name, disk_name)
-#   File.join(DISK_DIR, "#{node_name}-#{disk_name}.vmdk")
-# end
 
 def get_subnet_by_ip(ip)
   "#{ip.split('.')[0, 3].join('.')}.0/#{IPV4_CIDR}"
@@ -74,18 +69,10 @@ def get_mac_address(ip, idx)
   format("#{MAC_PREFIX}:%02x:%02x:%02x", idx, get_zone_index_by_ip(ip), ip.split(".").last.to_i)
 end
 
-def get_box_type(node)
-  node[:os] == :rocky ? ROCKY_BOX : UBUNTU_BOX
-end
-
-def get_box_version(node)
-  node[:os] == :rocky ? ROCKY_BOX_VERSION : UBUNTU_BOX_VERSION
-end
-
 def get_netplan_template(ips)
   ethernets = {}
   ips.each_with_index do |ip, i|
-    ethernets["lab#{i}"] = {
+    ethernets["interface#{i}"] = {
       "match"     => { "macaddress" => get_mac_address(ip, i) },
       "dhcp4"     => false,
       "dhcp6"     => false,
@@ -96,39 +83,55 @@ def get_netplan_template(ips)
   { "network" => { "version" => 2, "ethernets" => ethernets } }.to_yaml
 end
 
-def nmconnections_config(ips)
-  ips.each_with_index.map do |ip, i|
-    <<~INI
-      [connection]
-      id=lab#{i}
-      type=ethernet
-      autoconnect=true
-      autoconnect-priority=10
+def get_disk_setup_script(disk)
+  <<~SHELL
+    set -eu
 
-      [ethernet]
-      mac-address=#{get_mac_address(ip, i)}
-      mtu=#{get_zone_by_ip(ip)[:mtu]}
+    LABEL="#{disk[:label]}"
+    MOUNT="#{disk[:mount]}"
+    FSTYPE="#{disk[:fs]}"
 
-      [ipv4]
-      method=manual
-      address1=#{ip}/#{IPV4_CIDR}
-      never-default=true
-      may-fail=false
+    if ! blkid -L "$LABEL" >/dev/null 2>&1; then
+      target=""
+      for sys in /sys/block/*; do
+        name=$(basename "$sys")
+        case "$name" in loop*|sr*|ram*|dm-*|zram*|md*|fd*) continue ;; esac
+        dev="/dev/$name"
+        [ -b "$dev" ] || continue
+        # has partitions -> this is the OS disk
+        if ls -d "$sys/$name"* >/dev/null 2>&1; then continue; fi
+        # already carries a filesystem -> not ours to format
+        if blkid "$dev" >/dev/null 2>&1; then continue; fi
+        target="$dev"
+        break
+      done
 
-      [ipv6]
-      method=disabled
-    INI
-  end
+      if [ -z "$target" ]; then
+        echo "[disk] no empty second disk found -- is #{disk[:path]} attached?" >&2
+        exit 1
+      fi
+
+      echo "[disk] creating $FSTYPE labelled $LABEL on $target"
+      mkfs."$FSTYPE" -q -L "$LABEL" "$target"
+    fi
+
+    mkdir -p "$MOUNT"
+    if ! grep -q "LABEL=$LABEL" /etc/fstab; then
+      printf 'LABEL=%s  %s  %s  defaults,nofail  0  2\\n' \\
+        "$LABEL" "$MOUNT" "$FSTYPE" >> /etc/fstab
+    fi
+    mountpoint -q "$MOUNT" || mount "$MOUNT"
+    df -h "$MOUNT" | tail -1
+  SHELL
 end
 
 Vagrant.configure("2") do |config|
   config.vm.synced_folder ".", "/vagrant", disabled: true
+  config.vm.box = UBUNTU_BOX
+  config.vm.box_version = UBUNTU_BOX_VERSION
 
   NODES.each do |node|
     config.vm.define node[:name] do |m|
-      m.vm.box = get_box_type(node)
-      version  = get_box_version(node)
-      m.vm.box_version = version if version
       m.vm.hostname = node[:name]
 
       node[:ips].each_with_index do |ip, i|
@@ -140,111 +143,51 @@ Vagrant.configure("2") do |config|
           auto_config: false
       end
 
-      # Create the backing .vmdk on the host before the VM boots, and reclaim it on
-      # destroy so `vagrant destroy && vagrant up` is a genuinely clean rebuild (A1).
-      # (node[:disks] || []).each do |disk|
-      #   path = lab_disk_path(node[:name], disk[:name])
-
-      #   m.trigger.before :up do |t|
-      #     t.name = "create disk #{disk[:name]}"
-      #     t.ruby do |_env, _machine|
-      #       next if File.exist?(path)
-      #       require "fileutils"
-      #       FileUtils.mkdir_p(DISK_DIR)
-      #       # -t 0 = single growable file, so a 25 GB disk only costs what it uses
-      #       system(VDISKMANAGER, "-c", "-s", disk[:size], "-a", "lsilogic", "-t", "0", path) ||
-      #         raise("vmware-vdiskmanager failed to create #{path}")
-      #     end
-      #   end
-
-      #   m.trigger.after :destroy do |t|
-      #     t.name = "remove disk #{disk[:name]}"
-      #     t.ruby do |_env, _machine|
-      #       Dir.glob("#{path.sub(/\.vmdk\z/, '')}*.vmdk").each { |f| File.delete(f) }
-      #     end
-      #   end
-      # end
-
       m.vm.provider PROVIDER do |v|
         v.vmx["displayName"]          = node[:name]
         v.vmx["memsize"]              = node[:mem].to_s
         v.vmx["numvcpus"]             = node[:cpus].to_s
-        v.vmx["cpuid.coresPerSocket"] = "1"
+        v.vmx["cpuid.coresPerSocket"] = "2"
 
-        # Attach the extra disks created by the trigger above. independent-persistent
-        # keeps them out of VM snapshots: a `make revert` restores the OS, not OSD data.
-        # (node[:disks] || []).each_with_index do |disk, i|
-        #   unit = DISK_FIRST_UNIT + i
-        #   dev  = "#{DISK_CONTROLLER}:#{unit}"
-        #   v.vmx["#{dev}.present"]    = "TRUE"
-        #   v.vmx["#{dev}.deviceType"] = "disk"
-        #   v.vmx["#{dev}.fileName"]   = lab_disk_path(node[:name], disk[:name]).tr("\\", "/")
-        #   v.vmx["#{dev}.mode"]       = "independent-persistent"
-        # end
+        if node[:disk]
+          disk_path = File.expand_path(node[:disk][:path], __dir__).tr("\\", "/")
+          v.vmx["#{DISK_CONTROLLER}.present"]       = "TRUE"
+          v.vmx["#{DISK_CONTROLLER}.virtualDev"]    = "lsilogic"
+          v.vmx["#{DISK_CONTROLLER}:0.present"]     = "TRUE"
+          v.vmx["#{DISK_CONTROLLER}:0.deviceType"]  = "disk"
+          v.vmx["#{DISK_CONTROLLER}:0.fileName"]    = disk_path
+        end
 
         v.gui          = false
         v.linked_clone = true
       end
 
       macs = node[:ips].each_with_index.map { |ip, i| get_mac_address(ip, i) }.join(" ")
+      netplan_b64 = [get_netplan_template(node[:ips])].pack("m0")
 
-      if node[:os] == :rocky
-        nm_payload = nmconnections_config(node[:ips]).each_with_index.map do |ini, i|
-          "lab#{i}.nmconnection #{[ini].pack('m0')}"
-        end.join("\n")
+      m.vm.provision "shell", name: "network", inline: <<~SHELL
+        set -eu
 
-        m.vm.provision "shell", name: "network", inline: <<~SHELL
-          set -eu
+        # rm -f /etc/netplan/50-vagrant.yaml
+        printf '%s' '#{netplan_b64}' | base64 -d > "/etc/netplan/88-vagrant.yaml"
+        chmod 600 /etc/netplan/88-vagrant.yaml
 
-          for path in /sys/class/net/*; do
-            [ -e "$path/address" ] || continue
-            addr=$(cat "$path/address")
-            case " #{macs} " in
-              *" $addr "*)
-                dev=$(basename "$path")
-                nmcli -t -f NAME,DEVICE connection show \
-                  | awk -F: -v d="$dev" '$2 == d { print $1 }' \
-                  | while IFS= read -r conn; do
-                      nmcli connection delete "$conn" >/dev/null 2>&1 || true
-                    done
-                ;;
-            esac
-          done
+        for path in /sys/class/net/*; do
+          [ -e "$path/address" ] || continue
+          addr=$(cat "$path/address")
+          case " #{macs} " in
+            *" $addr "*) ip link set "$(basename "$path")" down ;;
+          esac
+        done
 
-          printf '%s\\n' '#{nm_payload}' | while read -r name b64; do
-            printf '%s' "$b64" | base64 -d > "#{NM_CONN_DIR}/$name"
-            chown root:root "#{NM_CONN_DIR}/$name"
-            chmod 600 "#{NM_CONN_DIR}/$name"
-          done
+        netplan apply
+        sleep 2
+      SHELL
 
-          restorecon -F "#{NM_CONN_DIR}" 2>/dev/null || true
-
-          nmcli connection reload
-          printf '%s\\n' '#{nm_payload}' | while read -r name _; do
-            nmcli connection up "${name%.nmconnection}" >/dev/null
-          done
-        SHELL
-      else
-        netplan_b64 = [get_netplan_template(node[:ips])].pack("m0")
-
-        m.vm.provision "shell", name: "network", inline: <<~SHELL
-          set -eu
-
-          rm -f /etc/netplan/50-vagrant.yaml
-          printf '%s' '#{netplan_b64}' | base64 -d > "/etc/netplan/60-vagrant.yaml"
-          chmod 600 /etc/netplan/60-vagrant.yaml
-
-          for path in /sys/class/net/*; do
-            [ -e "$path/address" ] || continue
-            addr=$(cat "$path/address")
-            case " #{macs} " in
-              *" $addr "*) ip link set "$(basename "$path")" down ;;
-            esac
-          done
-
-          netplan apply
-          sleep 2
-        SHELL
+      if node[:disk] && node[:disk][:fs]
+        m.vm.provision "shell",
+          name:   "disk",
+          inline: get_disk_setup_script(node[:disk])
       end
 
       m.vm.provision "file",

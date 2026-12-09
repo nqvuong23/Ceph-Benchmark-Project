@@ -29,6 +29,15 @@ chrony_local_stratum: 10
 chrony_sync_retries: 10
 chrony_sync_delay: 6
 
+# Every VM runs Ubuntu 24.04, so there is no per-distro split any more. If a
+# RedHat-family host is ever added back, move the four values below into
+# group_vars/RedHat.yml (chronyd, /etc/chrony.conf, /var/lib/chrony/drift) and
+# group_vars/Debian.yml, and restore a `group_by` play in site.yml.
+chrony_package: chrony
+chrony_service: chrony
+chrony_config_path: /etc/chrony/chrony.conf
+chrony_driftfile: /var/lib/chrony/chrony.drift
+
 # ---------------------------------------------------------------------------
 # Disk expectations: one OS disk plus whatever extra_disks the host declares.
 # ---------------------------------------------------------------------------

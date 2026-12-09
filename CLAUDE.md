@@ -8,8 +8,8 @@
 | Problem | A bioinformatics lab of 8–15 people; sequencing data (FASTQ/BAM/h5ad) scattered across the local disks of individual servers and a single NAS; no quotas, no capacity alerting, no backups, and maintenance requires a full shutdown |
 | Solution | A 3-node Ceph cluster on VMs providing CephFS (pipeline workspace), RBD (service volumes), and RGW (long-term storage); 3-layer monitoring; automation with Bash + Python |
 | Environment | VMware Workstation Pro 17 on a computer |
-| OS | Ceph nodes: Rocky Linux 9 (RHEL family), Ops + client nodes: Ubuntu 24.04 LTS |
-| Ceph version | Tentacle 20.2.x, deployed with cephadm (containers/podman) |
+| OS | All VMs: Ubuntu 24.04 LTS |
+| Ceph version | Tentacle 20.2.x from `download.ceph.com/debian-tentacle` suite `noble`, deployed with cephadm (containers/podman) |
 | Monitoring | Prometheus, Alertmanager, Grafana (hosted outside the Ceph cluster) |
 | Languages | Ansible (provisioning + all host/cluster configuration), Bash (backup jobs, benchmark runners), Python 3 (admin CLI, exporters, probe, drills) |
 | Control node | Ansible runs from **ops-01** |
@@ -49,12 +49,24 @@ Data to collect throughout:
 
 | VM | OS | vCPU | RAM | Disk | Services |
 |---|---|---|---|---|---|
-| ceph-01 | Rocky Linux 9 | 2 | 3 GB | 20 GB OS + 1 × 25 GB OSD | MON, MGR (active), OSD.0, MDS (active) |
-| ceph-02 | Rocky Linux 9 | 2 | 3 GB | 20 GB OS + 1 × 25 GB OSD | MON, MGR (standby), OSD.1, MDS (standby) |
-| ceph-03 | Rocky Linux 9 | 2 | 2 GB | 20 GB OS + 1 × 25 GB OSD | MON, OSD.2, RGW |
+| ceph-01 | Ubuntu 24.04 LTS | 2 | 3 GB | 20 GB OS + 1 × 25 GB OSD | MON, MGR (active), OSD.0, MDS (active) |
+| ceph-02 | Ubuntu 24.04 LTS | 2 | 3 GB | 20 GB OS + 1 × 25 GB OSD | MON, MGR (standby), OSD.1, MDS (standby) |
+| ceph-03 | Ubuntu 24.04 LTS | 2 | 2 GB | 20 GB OS + 1 × 25 GB OSD | MON, OSD.2, RGW |
 | ops-01 | Ubuntu 24.04 LTS | 2 | 2 GB | 20 GB OS + 15 GB backup | Prometheus, Alertmanager, Grafana, backup target, `labstor` CLI + `labstor-usage-exporter` |
 | client-01 | Ubuntu 24.04 LTS | 1 | 512 MB | 20 GB OS | Compute node: mount CephFS, run synthetic probe |
 | client-02 | Ubuntu 24.04 LTS | 1 | 512 MB | 20 GB OS | Compute node + "service VM" using RBD |
+
+ceph-01..03 and ops-01 have a second disk; client-01/02 stay single-disk:
+
+| Host | Second disk | Filesystem | Purpose |
+|---|---|---|---|
+| ceph-01..03 | 25 GB | **none — raw** | BlueStore OSD. cephadm requires a device with no partition table and no filesystem signature, so nothing may format it |
+| ops-01 | 15 GB | ext4 on `/srv/backup` | restic repository: the off-cluster backup target, on a disk that is not part of Ceph |
+
+The `.vmdk` files are created once on the host by
+`vagrant-provision/create-vm-disks.ps1` into `.vm-disk/` (gitignored); the
+`Vagrantfile` only attaches them, on a dedicated `scsi1` controller so nothing
+depends on which controller the box uses for its OS disk.
 
 Mandatory memory-limit configuration for the 10.5 GB plan:
 
@@ -92,7 +104,7 @@ IP assignment:
 Configuration items:
 
 - vmnet setup is a one-time host step (Virtual Network Editor needs Administrator): set `vmnet8` NAT to 192.168.10.0/24 and turn its DHCP off, create `vmnet2` as Host-only on 192.168.20.0/24 with DHCP off. The `vmware_network` role drives `vnetlib64.exe` where it can and otherwise asserts the expected state and fails with the manual steps; record whichever path worked in an ADR, since this is the one step `make up` cannot fully own.
-- Static IPs via cloud-init: `nmcli`/NetworkManager on Rocky, netplan on Ubuntu. VMware Workstation has no cloud-init datasource, so each VM gets a NoCloud seed ISO (`user-data` + `meta-data`) attached as a CD-ROM — built by the `vmware_vm` role.
+- Static IPs via netplan on every VM — all six are Ubuntu 24.04, so there is one mechanism instead of two. VMware Workstation has no cloud-init datasource, so each VM gets a NoCloud seed ISO (`user-data` + `meta-data`) attached as a CD-ROM — built by the `vmware_vm` role. Until that role exists the `Vagrantfile` writes `/etc/netplan/60-vagrant.yaml` directly, matching interfaces by MAC address.
 - Name resolution: `/etc/hosts` templated from the Ansible inventory by the `baseline` role, consistent hostnames (use either FQDN or short names throughout, never a mix)
 - NTP: chrony on every node, the same upstream source, synchronized before bootstrapping Ceph
 - MTU 9000 verification: `ping -M do -s 8972 <peer-cluster-ip>`. The cluster NIC must be **vmxnet3** — the e1000e emulation does not carry jumbo frames reliably on a vmnet switch. This check is a hard gate: if it fails, drop the cluster network to MTU 1500, record it in an ADR, and report C2 as "not measurable" rather than leaving a silently broken MTU.
@@ -224,10 +236,10 @@ A task belongs to Ansible if the answer to "would I want to re-run this to corre
 
 Ansible principles:
 
-- Single source of truth: the Ansible inventory `ansible/inventory/hosts.yml` plus `group_vars/` (names, public/cluster IPs, roles, distro, OSD disks, per-VM vCPU/RAM, `.vmx` path, vmnet assignment); never hard-code IPs. This replaces the old standalone `inventory/hosts.yaml` — there is one inventory and Ansible reads it natively.
+- Single source of truth: the Ansible inventory `ansible/inventories/hosts.yml` plus `inventories/group_vars/` (names, public/cluster IPs, roles, extra disks, per-VM vCPU/RAM, `.vmx` path, vmnet assignment); never hard-code IPs. There is one inventory and Ansible reads it natively.
 - Idempotency comes from using real modules, not from `command` with a hand-rolled guard. Where `command`/`shell` is unavoidable (`cephadm`, `ceph orch`, `radosgw-admin`, `vmrun`), it carries `creates:`/`removes:` or a `changed_when:` driven by parsed `-f json` output, plus `check_mode:` support.
 - `ansible-playbook --check --diff` must be clean on a converged cluster. That is the A2 evidence, so no task may be allowed to report `changed` on every run.
-- Multi-distro handling moves from `os-detect.sh` to `ansible_os_family` conditionals and `group_vars/{RedHat,Debian}.yml` — package names, firewall module (`firewalld` vs `ufw`), SELinux.
+- Single distro: every VM is Ubuntu 24.04, so there are no `ansible_os_family` conditionals, no `group_by` play and no `group_vars/{RedHat,Debian}.yml`. `inventories/group_vars/all.yml` records exactly which values would have to split again if a RHEL-family host were ever added back, so the simplification is reversible rather than baked in.
 - Secrets (cephx keys, S3 credentials, Telegram token, Grafana admin password) live in `ansible-vault`-encrypted `group_vars/*/vault.yml`; the vault password file is never committed.
 - Roles are the unit of reuse; playbooks only compose roles and set `serial:` where a rolling change is required.
 
@@ -243,10 +255,10 @@ Repository structure:
 labstor/
 ├── ansible/
 │   ├── ansible.cfg
-│   ├── inventory/hosts.yml          single source of truth (YAML inventory)
-│   ├── group_vars/                  all.yml, ceph.yml, ops.yml, clients.yml,
-│   │                                RedHat.yml, Debian.yml, */vault.yml
-│   ├── host_vars/
+│   ├── inventories/hosts.yml        single source of truth (YAML inventory)
+│   ├── inventories/group_vars/      all.yml, ceph.yml, ops.yml, clients.yml,
+│   │                                */vault.yml
+│   ├── inventories/host_vars/
 │   ├── site.yml                     full build: provision → baseline → ceph → monitoring → clients
 │   ├── playbooks/                   provision.yml, baseline.yml, ceph.yml, monitoring.yml,
 │   │                                clients.yml, labstor.yml, patch.yml, destroy.yml
@@ -255,7 +267,7 @@ labstor/
 │       ├── vmware_vm/               .vmx + .vmdk + NoCloud seed ISO, power on (localhost)
 │       ├── baseline/                timezone, chrony, /etc/hosts, ops user, sysctl, swapfile,
 │       │                            podman, lvm2, python3, jq, security updates
-│       ├── firewall/                firewalld (Rocky) / ufw (Ubuntu) from the port allowlist
+│       ├── firewall/                ufw, rules generated from the port allowlist
 │       ├── ssh_hardening/           key-only, no password auth, sshd_config.d
 │       ├── node_exporter/           binary + unit + textfile dir + per-group collector set
 │       ├── cephadm_bootstrap/       bootstrap, add hosts, labels, RAM-limit config, mgr modules
@@ -283,15 +295,15 @@ Group 1 — Building the system (Ansible roles, composed by `site.yml`):
 | Role | Runs on | Function | Multi-distro handling |
 |---|---|---|---|
 | `vmware_network` | localhost | Assert/configure `vmnet8` (NAT, 192.168.10.0/24) and `vmnet2` (Host-only, 192.168.20.0/24), both with DHCP off; drives `vnetlib64.exe` where possible, otherwise fails with the exact Virtual Network Editor steps to perform. Ansible has no VMware Workstation module, so this role is `command:` tasks with explicit `changed_when:` | — |
-| `vmware_vm` | localhost | `template:` the `.vmx` per host from inventory, create OS and OSD disks with `vmware-vdiskmanager` (`creates:` guard), build the NoCloud `seed.iso` (`oscdimg`/`genisoimage`) from templated `user-data` + `meta-data`, boot with `vmrun start <vmx> nogui`, then `wait_for_connection`. OSD disks are `independent-persistent` so snapshots never capture them | — |
-| `baseline` | all VMs | Timezone, chrony, `/etc/hosts` from inventory, ops user + sudo, sysctl (incl. `vm.swappiness`), 1 GB swapfile on clients, podman, lvm2, python3, jq, security updates | `ansible_os_family` + `group_vars/{RedHat,Debian}.yml` for package names; asserts SELinux is `Enforcing` on Rocky |
-| `firewall` | all VMs | Default-deny inbound, rules generated from the port allowlist table in `group_vars/all.yml` — the allowlist is data, not duplicated prose | `ansible.posix.firewalld` (Rocky) vs `community.general.ufw` (Ubuntu) |
+| `vmware_vm` | localhost | `template:` the `.vmx` per host from inventory, create OS and OSD disks with `vmware-vdiskmanager` (`creates:` guard), build the NoCloud `seed.iso` (`oscdimg`/`genisoimage`) from templated `user-data` + `meta-data`, boot with `vmrun start <vmx> nogui`, then `wait_for_connection`. Data disks stay in the **default (dependent)** snapshot mode: Workstation greys out snapshots of a running VM that owns an independent disk, and `labstor drill` has to snapshot a running VM | — |
+| `baseline` | all VMs | Timezone, chrony, `/etc/hosts` from inventory, ops user + sudo, sysctl (incl. `vm.swappiness`), 1 GB swapfile on clients, podman, lvm2, python3, jq, security updates | Single distro, so no conditionals; asserts AppArmor is enabled |
+| `firewall` | all VMs | Default-deny inbound, rules generated from the port allowlist table in `group_vars/all.yml` — the allowlist is data, not duplicated prose | `community.general.ufw` on every host |
 | `ssh_hardening` | all VMs | Key-only auth, `PasswordAuthentication no`, `PermitRootLogin prohibit-password` | Drop-in under `sshd_config.d` on both families |
 | `node_exporter` | all VMs | Binary, systemd unit, textfile collector directory; the restricted collector set applies only to the `clients` group | — |
 | `cephadm_bootstrap` | ceph-01 | `cephadm bootstrap --skip-monitoring-stack --skip-dashboard`, add hosts + labels, set the RAM-limit config, enable mgr modules. Guarded by a `ceph -s -f json` probe so a second run is a no-op | — |
 | `ceph_cluster` | ceph-01 | `ceph orch apply -i` the mon/mgr/osd/mds/rgw specs; `changed_when:` from the orchestrator's own JSON output | — |
 | `ceph_pools` | ceph-01 | fs `labfs`, `rbd-services`, subvolume groups, the experimental EC pool | — |
-| `ceph_client` | clients, ops-01 | Install `ceph-common`, write keyring + `ceph.conf`, CephFS mount via `ansible.posix.mount`, map RBD, configure the `aws cli` endpoint. ops-01 gets the read-only backup mount and the admin keyring; clients get a per-project keyring only | Package names and repos differ between Ubuntu and Rocky. Both client VMs are Ubuntu, so the Rocky branch is exercised by applying the role to a Ceph node |
+| `ceph_client` | clients, ops-01 | Install `ceph-common`, write keyring + `ceph.conf`, CephFS mount via `ansible.posix.mount`, map RBD, configure the `aws cli` endpoint. ops-01 gets the read-only backup mount and the admin keyring; clients get a per-project keyring only | Single distro: `ceph-common` comes from `download.ceph.com/debian-tentacle` (`noble`) on every host that needs it, so the client and the Ceph nodes share one package source |
 | `monitoring_stack` | ops-01 | Compose file, Prometheus config + rules, Alertmanager config, Grafana provisioning and dashboard JSON; handlers reload rather than restart where the service supports it | — |
 | `labstor_tools` | ops-01, clients | Deploy `tools/labstor` and `bench/`, install the `labstor-probe` and `labstor-usage-exporter` units per host role, install the `scratch/` cleanup timer on client-01, install fio/minimap2/samtools on the clients | — |
 | `backup_jobs` | ops-01 | Deploy `backup/*.sh`, initialise the restic repo, install the systemd timers | — |
@@ -342,8 +354,8 @@ Scheduled automation (systemd timers, all deployed by Ansible):
 | Item | Configuration | How it is verified |
 |---|---|---|
 | SSH | Key-only, `PasswordAuthentication no`, `PermitRootLogin prohibit-password`, a dedicated ops user with sudo | `ssh -o PreferredAuthentications=password` is rejected |
-| Default firewall | Deny inbound, open only per source subnet | `firewall-cmd --list-all` (Rocky), `ufw status verbose` (Ubuntu), `nmap` from a host outside the allowlist |
-| SELinux | Keep `Enforcing` on Rocky; resolve denials with contexts/booleans, record an ADR | `getenforce`, `ausearch -m avc` |
+| Default firewall | Deny inbound, open only per source subnet | `ufw status verbose`, plus `nmap` from a host outside the allowlist |
+| AppArmor | Keep enabled on every VM; resolve denials by adjusting the profile, never by disabling it, and record an ADR | `aa-status`, `journalctl -k -g apparmor` |
 | cephx least privilege | One key per project, restricted to the correct subvolume path; `client.admin` only on the `_admin` node (ceph-01) and on ops-01 for the `labstor` CLI — never on client-01/client-02; the backup key is `r` only | Test A6 returns `Permission denied` |
 | TLS | Self-created internal CA; HTTPS for RGW and Grafana; distribute the CA cert to clients | `openssl s_client`, `aws s3 ls` over HTTPS |
 | Secrets | Keyrings, S3 keys, the Telegram token and the Grafana admin password live in `ansible-vault`-encrypted `group_vars/*/vault.yml`; the vault password file and any generated keyring are in `.gitignore`; `gitleaks` in CI; keyring files mode 0600; tasks handling them use `no_log: true` | CI passes, `find -perm`, `ansible-vault view` required to read anything sensitive in the repo |
@@ -403,7 +415,7 @@ Periodic verification:
 - Run a full-cluster recovery drill at least once and record the results in `docs/drills/`
 Incident drill scenarios (run via `labstor drill` on the WSL control node, which drives VM power state through `tools/labstor/vmware.py`):
 
-Before a destructive drill, `labstor drill` takes a VMware snapshot of the affected VMs (`vmrun snapshot`) so a failed drill can be rolled back with `make revert` instead of a full rebuild. OSD disks are `independent-persistent`, so they are **not** in the snapshot — a revert restores the OS, not the OSD data; for data-loss scenarios (D9) rely on CephFS snapshots and restic as designed.
+Before a destructive drill, `labstor drill` takes a VMware snapshot of the affected VMs (`vmrun snapshot`) so a failed drill can be rolled back with `make revert` instead of a full rebuild. The data disks are in the default snapshot mode, so a snapshot **does** capture OSD data and `make revert` rolls the cluster back as a whole. That is the deliberate trade: Workstation refuses to snapshot a running VM that owns an independent disk, and a drill tool that cannot snapshot a running VM is useless. Two consequences follow. D9 (accidental deletion) must be recovered through CephFS snapshots and restic as designed and **never** by `make revert`, otherwise the drill measures nothing. And a revert of one node while the others keep running puts a stale OSD back into the cluster, so `make revert` is an all-nodes-or-nothing operation — `labstor drill` enforces this.
 
 | # | Scenario | Fault injection | Figures to collect |
 |---|---|---|---|

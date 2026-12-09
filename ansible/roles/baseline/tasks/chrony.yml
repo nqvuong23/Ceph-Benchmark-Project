@@ -5,7 +5,6 @@
   ansible.builtin.apt:
     update_cache: true
     cache_valid_time: 3600
-  when: ansible_facts.os_family == 'Debian'
   changed_when: false
 
 - name: Install chrony
@@ -14,17 +13,17 @@
     state: present
 
 # chrony.service declares Conflicts=systemd-timesyncd.service, so systemd keeps
-# a not-found stub for that unit and service_facts reports the key on every
-# host -- including Rocky, where timesyncd does not exist at all. Checking the
-# vendor unit file is the only guard that tells the two cases apart.
+# a not-found stub for that unit and service_facts reports the key even on a
+# host where timesyncd is not installed. Checking the vendor unit file is the
+# only guard that tells the two cases apart.
 - name: Look for a systemd-timesyncd unit file
   ansible.builtin.stat:
     path: /usr/lib/systemd/system/systemd-timesyncd.service
   register: baseline_timesyncd
 
 # Two time daemons fighting over the clock is the classic source of
-# MON_CLOCK_SKEW, so chrony is left as the only one running. On Ubuntu 24.04
-# installing chrony already removes the systemd-timesyncd package (both provide
+# MON_CLOCK_SKEW, so chrony is left as the only one running. Installing chrony
+# on Ubuntu 24.04 already removes the systemd-timesyncd package (both provide
 # time-daemon), which makes this a safety net rather than the usual path.
 - name: Stop and mask systemd-timesyncd
   ansible.builtin.systemd:
